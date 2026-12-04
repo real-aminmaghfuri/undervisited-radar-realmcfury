@@ -1,25 +1,30 @@
-"""Undervisited Radar — rank the eligible games most likely to break out.
+#!/usr/bin/env python3
+"""Undervisited Radar — rank the next Roblox breakout.
 
-Reads one snapshot (games with 14 days of daily visits) and writes the ids
-most likely to reach 100,000 total visits within 30 days. The ranking comes
-from a 15-feature logistic model fitted on the 12 practice snapshots (see
-DATA-ANALYSIS.md section 6), plus a platform-drift gate that answers with an
-empty list on weeks where nothing breaks out.
+Given a snapshot of small Roblox games, name the ones most likely to reach
+100,000 visits within the next 30 days. Each eligible game (under 25,000
+visits) gets a breakout probability from a fifteen-feature logistic model
+fitted on the twelve practice snapshots. A platform-drift gate answers with
+an empty list on quiet weeks where nothing breaks out, and only games whose
+probability clears 0.20 are named, at least one and at most ten.
+
+Reads every ``*.in`` file in ``$MAKEFUN_INPUT_DIR`` (default ``/input``) and
+writes the matching ``*.out`` (``{"ranked": [...]}``) into
+``$MAKEFUN_OUTPUT_DIR`` (default ``/output``). Standard library only, no
+clock, no randomness, deterministic.
 """
 
 import json
 import math
 import os
+import sys
 
-TARGET = 100_000
-ELIGIBLE_BELOW = 25_000
-GATE_DRIFT = 0.88
-PICK_FLOOR = 0.20
-MAX_PICKS = 10
+# Logistic weights, means and spreads fitted on all twelve practice
+# snapshots (DATA-ANALYSIS.md section 6). Features are standardised before
+# the dot product; the intercept is -4.635.
 INTERCEPT = -4.635
-
-# (weight, mean, sd) per feature, from the fit on all 12 practice snapshots.
-PARAMS = {
+WEIGHTS = {
+    # name: (weight, mean, sd)
     "r_first": (0.424, 0.009, 0.082),
     "margin14": (0.368, -0.156, 0.134),
     "fade": (0.363, 0.677, 0.270),
@@ -37,81 +42,85 @@ PARAMS = {
     "r_second": (-0.045, 0.026, 0.158),
 }
 
+GATE = 0.88      # driftEst below this -> answer with an empty list
+P_FLOOR = 0.20   # name a game only while its probability clears this
+MAX_PICKS = 10
 
-def log_rate(days):
-    """Slope of ln(daily) against day index, positive days only.
 
-    Fewer than three positive days means no usable slope, so 0.
+def log_rate(days, start, end):
+    """Log-linear growth rate over days[start:end].
+
+    Ordinary least squares of ln(daily) against the day index, using only
+    days with a positive count. Fewer than three positive days means no
+    measurable slope, so the rate is 0.
     """
-    pts = [(i, math.log(v)) for i, v in enumerate(days) if v > 0]
+    pts = [(i, math.log(v)) for i, v in enumerate(days[start:end], start) if v > 0]
     if len(pts) < 3:
         return 0.0
-    mx = sum(p[0] for p in pts) / len(pts)
-    my = sum(p[1] for p in pts) / len(pts)
+    n = len(pts)
+    mx = sum(x for x, _ in pts) / n
+    my = sum(y for _, y in pts) / n
     num = sum((x - mx) * (y - my) for x, y in pts)
     den = sum((x - mx) ** 2 for x, _ in pts)
     return num / den if den else 0.0
 
 
-def _growth(last, rate):
-    """Visits added over 30 days if each day grows by `rate` from `last`."""
-    total = 0.0
-    term = last * (1.0 + rate)
-    for _ in range(30):
-        total += term
-        term *= (1.0 + rate)
-    return total
-
-
 def needed_rate(visits, last):
-    """Daily rate needed for visits + 30 days of growth to reach TARGET."""
-    target = TARGET - visits
-    if target <= 0:
+    """Daily growth rate the game still needs to reach 100,000 visits.
+
+    Solves visits + sum_{t=1..30} last * (1 + r)^t = 100,000 by bisection.
+    Zero when the goal is already met by thirty flat days at the last level.
+    """
+    if visits + 30 * last >= 100000:
         return 0.0
-    if last <= 0:
-        return 1.0
-    if 30 * last >= target:
-        return 0.0
-    lo, hi = 0.0, 1.0
-    while _growth(last, hi) < target and hi < 64.0:
+
+    def total(r):
+        if r <= 0.0:
+            return visits + 30 * last
+        return visits + last * (1.0 + r) * ((1.0 + r) ** 30 - 1.0) / r
+
+    lo, hi = 0.0, 10.0
+    while total(hi) < 100000 and hi < 1e6:
         hi *= 2.0
     for _ in range(80):
         mid = (lo + hi) / 2.0
-        if _growth(last, mid) < target:
+        if total(mid) < 100000:
             lo = mid
         else:
             hi = mid
     return (lo + hi) / 2.0
 
 
-def features(game):
+def game_features(game):
+    """The fifteen model features for one eligible game."""
     d = game["daily_visits"]
     visits = game["visits"]
     last = d[-1]
-    m3 = sum(d[-3:]) / len(d[-3:])
-    prev = d[-6:-3]
-    prev3 = sum(prev) / len(prev) if prev else 0.0
+    m3 = sum(d[-3:]) / 3.0
+    prev3 = sum(d[8:11]) / 3.0
+
     top = max(d)
-    top_i = d.index(top)
-    rest = d[:top_i] + d[top_i + 1:]
-    mean_rest = sum(rest) / len(rest) if rest else 0.0
-    if mean_rest > 0:
-        spike = math.log(top / mean_rest)
+    baseline = (sum(d) - top) / 13.0
+    if baseline > 0:
+        spike = math.log(top / baseline)
     else:
-        # No baseline to compare against (a one-day launch whose other days
-        # are all zero): the analyst's fit uses log(1e-9) here, which lifts
-        # such launches instead of scoring them as flat.
+        # A launch with no earlier baseline has no meaningful spike at all.
+        # Give it a strongly negative floor instead of a neutral zero, so a
+        # one-day-old game is judged on its level and staying power, not on
+        # a spike it never had.
         spike = math.log(1e-9)
-    r7 = log_rate(d[-7:])
-    r14 = log_rate(d)
+
+    r14 = log_rate(d, 0, 14)
+    r7 = log_rate(d, 7, 14)
     rneed = needed_rate(visits, last)
+
     return {
         "log_last": math.log(max(last, 1)),
         "log_m3": math.log(max(m3, 1)),
         "r7": r7,
         "r14": r14,
-        "r_first": log_rate(d[:7]),
-        "r_second": log_rate(d[7:]),
+        "r_first": log_rate(d, 0, 7),
+        "r_second": r7,
         "trend3": (m3 / prev3) if prev3 > 0 else 1.0,
         "fav": (game["favorites"] / visits) if visits > 0 else 0.0,
         "sess": game["avg_session_min"],
@@ -124,43 +133,49 @@ def features(game):
     }
 
 
-def breakout_prob(feats):
+def breakout_probability(feats):
+    """Logistic probability from the standardised features."""
     z = INTERCEPT
-    for name, (w, mean, sd) in PARAMS.items():
+    for name, (w, mean, sd) in WEIGHTS.items():
         z += w * (feats[name] - mean) / sd
-    if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z))
-    ez = math.exp(z)
-    return ez / (1.0 + ez)
+    return 1.0 / (1.0 + math.exp(-z))
 
 
-def platform_drift(games):
-    """Day-14 / day-1 total daily visits, established games only."""
-    first = 0
-    last = 0
-    for g in games:
-        if g["visits"] >= ELIGIBLE_BELOW:
-            d = g["daily_visits"]
-            first += d[0]
-            last += d[-1]
-    if first <= 0:
+def drift_est(games):
+    """Platform drift among established games (visits >= 25,000).
+
+    Total last-day daily visits divided by total first-day daily visits.
+    Quiet weeks sit near 0.81; breakout weeks never drop below 0.93. The
+    last day is used (not a fixed index) so short snapshots still work.
+    """
+    big = [g for g in games if g["visits"] >= 25000]
+    day1 = sum(g["daily_visits"][0] for g in big)
+    day_last = sum(g["daily_visits"][-1] for g in big)
+    if day1 <= 0:
         return 1.0
-    return last / first
+    return day_last / day1
 
 
-def forecast(snapshot):
-    games = snapshot.get("games", [])
-    if platform_drift(games) < GATE_DRIFT:
+def rank_snapshot(snapshot):
+    """Ranked ids for one snapshot, or [] on a quiet week."""
+    games = snapshot["games"]
+    if drift_est(games) < GATE:
         return []
     scored = []
-    for g in games:
-        if g["visits"] >= ELIGIBLE_BELOW:
+    for game in games:
+        if game["visits"] >= 25000:
             continue
-        scored.append((breakout_prob(features(g)), g["id"]))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    picks = [gid for p, gid in scored if p >= PICK_FLOOR][:MAX_PICKS]
-    if not picks and scored:
-        picks = [scored[0][1]]
+        p = breakout_probability(game_features(game))
+        scored.append((p, game["id"]))
+    scored.sort(key=lambda item: -item[0])
+    picks = []
+    for p, gid in scored:
+        if len(picks) >= MAX_PICKS:
+            break
+        if p >= P_FLOOR or not picks:
+            picks.append(gid)
+        else:
+            break
     return picks
 
 
@@ -172,13 +187,14 @@ def main():
         if not name.endswith(".in"):
             continue
         case = name[:-3]
-        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
-            snap = json.load(fh)
-        answer = {"ranked": forecast(snap)}
+        with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        ranked = rank_snapshot(snapshot)
         with open(os.path.join(out_dir, case + ".out"), "w", encoding="utf-8") as fh:
-            json.dump(answer, fh)
+            json.dump({"ranked": ranked}, fh)
             fh.write("\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
